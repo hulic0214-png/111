@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>足球物理小游戏</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #fff;
+    }
+    body {
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      cursor: default;
+      font-family: sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: #fff;
+      cursor: default;
+    }
+    canvas.dragging {
+      cursor: grabbing;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <script>
+    (() => {
+      const CONFIG = {
+        gravity: 1800,
+        restitution: 0.78,
+        airDamping: 0.996,
+        airAngularDamping: 0.995,
+        groundFrictionPerSec: 0.985,
+        wallFriction: 0.992,
+        gridSize: 40,
+        maxThrowSpeed: 1800,
+        trailMax: 18,
+        trailMinSpeed: 260,
+        sampleWindowMs: 120,
+        dtMax: 0.025,
+        settleBounceVy: 85,
+        stopSpeedX: 8,
+        stopSpeedY: 10,
+        ballRadius: 34
+      };
+
+      const canvas = document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+
+      let viewWidth = window.innerWidth;
+      let viewHeight = window.innerHeight;
+      let dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+
+      const ball = {
+        x: 0,
+        y: 0,
+        radius: CONFIG.ballRadius,
+        vx: 0,
+        vy: 0,
+        angle: 0,
+        angularVelocity: 0,
+        isDragging: false,
+        isGrounded: false
+      };
+
+      const drag = {
+        offsetX: 0,
+        offsetY: 0,
+        samples: []
+      };
+
+      const trail = [];
+
+      let lastTime = 0;
+
+      function clamp(v, min, max) {
+        return Math.max(min, Math.min(max, v));
+      }
+
+      function getMousePos(event) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: event.clientX - rect.left,
+          y: event.clientY - rect.top
+        };
+      }
+
+      function initCanvas() {
+        resizeCanvas(true);
+        window.addEventListener('resize', () => resizeCanvas(false));
+        canvas.addEventListener('mousedown', handleMouseDown);
+        window.addEventListener('mousemove', handleMouseMove);
+        window.addEventListener('mouseup', handleMouseUp);
+        canvas.addEventListener('contextmenu', e => e.preventDefault());
+        requestAnimationFrame(gameLoop);
+      }
+
+      function resizeCanvas(first = false) {
+        const oldW = viewWidth;
+        const oldH = viewHeight;
+
+        viewWidth = window.innerWidth;
+        viewHeight = window.innerHeight;
+        dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+
+        canvas.width = Math.round(viewWidth * dpr);
+        canvas.height = Math.round(viewHeight * dpr);
+        canvas.style.width = viewWidth + 'px';
+        canvas.style.height = viewHeight + 'px';
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        if (first) {
+          ball.x = viewWidth * 0.5;
+          ball.y = viewHeight * 0.5;
+        } else {
+          if (oldW > 0 && oldH > 0) {
+            ball.x = clamp(ball.x, ball.radius, viewWidth - ball.radius);
+            ball.y = clamp(ball.y, ball.radius, viewHeight - ball.radius);
+          }
+        }
+      }
+
+      function handleMouseDown(event) {
+        if (event.button !== 0) return;
+
+        const m = getMousePos(event);
+        const dx = m.x - ball.x;
+        const dy = m.y - ball.y;
+        if (dx * dx + dy * dy <= ball.radius * ball.radius) {
+          ball.isDragging = true;
+          ball.isGrounded = false;
+          ball.vx = 0;
+          ball.vy = 0;
+          ball.angularVelocity = 0;
+          drag.offsetX = m.x - ball.x;
+          drag.offsetY = m.y - ball.y;
+          drag.samples.length = 0;
+          trail.length = 0;
+          canvas.classList.add('dragging');
+          pushSample(ball.x, ball.y, performance.now());
+        }
+      }
+
+      function handleMouseMove(event) {
+        if (!ball.isDragging) return;
+        const m = getMousePos(event);
+        ball.x = clamp(m.x - drag.offsetX, ball.radius, viewWidth - ball.radius);
+        ball.y = clamp(m.y - drag.offsetY, ball.radius, viewHeight - ball.radius);
+        pushSample(ball.x, ball.y, performance.now());
+      }
+
+      function handleMouseUp(event) {
+        if (event.button !== 0 || !ball.isDragging) return;
+        ball.isDragging = false;
+        canvas.classList.remove('dragging');
+
+        const now = performance.now();
+        pruneSamples(now);
+
+        if (drag.samples.length >= 2) {
+          let first = drag.samples[0];
+          let last = drag.samples[drag.samples.length - 1];
+
+          for (let i = drag.samples.length - 1; i > 0; i--) {
+            if (last.t - drag.samples[i - 1].t >= 24) {
+              first = drag.samples[i - 1];
+              break;
+            }
+          }
+
+          const dt = Math.max((last.t - first.t) / 1000, 0.001);
+          let vx = (last.x - first.x) / dt;
+          let vy = (last.y - first.y) / dt;
+
+          const speed = Math.hypot(vx, vy);
+          if (speed > CONFIG.maxThrowSpeed) {
+            const s = CONFIG.maxThrowSpeed / speed;
+            vx *= s;
+            vy *= s;
+          }
+
+          ball.vx = vx;
+          ball.vy = vy;
+          ball.angularVelocity = ball.vx / ball.radius;
+        } else {
+          ball.vx = 0;
+          ball.vy = 0;
+        }
+
+        drag.samples.length = 0;
+      }
+
+      function pushSample(x, y, t) {
+        drag.samples.push({ x, y, t });
+        pruneSamples(t);
+      }
+
+      function pruneSamples(now) {
+        const cutoff = now - CONFIG.sampleWindowMs;
+        while (drag.samples.length && drag.samples[0].t < cutoff) {
+          drag.samples.shift();
+        }
+      }
+
+      function updatePhysics(dt) {
+        if (ball.isDragging) return;
+
+        ball.vy += CONFIG.gravity * dt;
+
+        const airFactor = Math.pow(CONFIG.airDamping, dt * 60);
+        ball.vx *= airFactor;
+        ball.vy *= airFactor;
+
+        if (!ball.isGrounded) {
+          ball.angularVelocity *= Math.pow(CONFIG.airAngularDamping, dt * 60);
+        }
+
+        ball.x += ball.vx * dt;
+        ball.y += ball.vy * dt;
+
+        resolveBoundaryCollisions(dt);
+        updateRotation(dt);
+      }
+
+      function resolveBoundaryCollisions(dt) {
+        ball.isGrounded = false;
+
+        if (ball.x - ball.radius < 0) {
+          ball.x = ball.radius;
+          if (ball.vx < 0) ball.vx = -ball.vx * CONFIG.restitution;
+          ball.vy *= CONFIG.wallFriction;
+          ball.angularVelocity = ball.vx / ball.radius;
+        }
+
+        if (ball.x + ball.radius > viewWidth) {
+          ball.x = viewWidth - ball.radius;
+          if (ball.vx > 0) ball.vx = -ball.vx * CONFIG.restitution;
+          ball.vy *= CONFIG.wallFriction;
+          ball.angularVelocity = ball.vx / ball.radius;
+        }
+
+        if (ball.y - ball.radius < 0) {
+          ball.y = ball.radius;
+          if (ball.vy < 0) ball.vy = -ball.vy * CONFIG.restitution;
+        }
+
+        if (ball.y + ball.radius > viewHeight) {
+          ball.y = viewHeight - ball.radius;
+
+          if (ball.vy > 0) {
+            ball.vy = -ball.vy * CONFIG.restitution;
+          }
+
+          if (Math.abs(ball.vy) < CONFIG.settleBounceVy) {
+            ball.y = viewHeight - ball.radius;
+            ball.vy = 0;
+            ball.isGrounded = true;
+
+            const frictionFactor = Math.pow(CONFIG.groundFrictionPerSec, dt * 60);
+            ball.vx *= frictionFactor;
+
+            if (Math.abs(ball.vx) < CONFIG.stopSpeedX) ball.vx = 0;
+            ball.angularVelocity = ball.vx / ball.radius;
+            if (Math.abs(ball.vx) === 0) ball.angularVelocity = 0;
+          } else {
+            ball.vx *= 0.992;
+          }
+        }
+
+        if (Math.abs(ball.vx) < 0.01) ball.vx = 0;
+        if (Math.abs(ball.vy) < 0.01) ball.vy = 0;
+
+        if (ball.y + ball.radius >= viewHeight - 0.001 && ball.vy === 0) {
+          ball.isGrounded = true;
+          if (Math.abs(ball.vx) < CONFIG.stopSpeedX) {
+            ball.vx = 0;
+            if (Math.abs(ball.angularVelocity) < 0.02) ball.angularVelocity = 0;
+          }
+          if (Math.abs(ball.vy) < CONFIG.stopSpeedY) ball.vy = 0;
+        }
+      }
+
+      function updateRotation(dt) {
+        if (ball.isGrounded) {
+          ball.angularVelocity = ball.vx / ball.radius;
+        }
+        ball.angle += ball.angularVelocity * dt;
+      }
+
+      function updateTrail() {
+        const speed = Math.hypot(ball.vx, ball.vy);
+        if (!ball.isDragging && speed > CONFIG.trailMinSpeed) {
+          trail.push({
+            x: ball.x,
+            y: ball.y,
+            r: ball.radius,
+            life: 1
+          });
+        }
+
+        for (let i = trail.length - 1; i >= 0; i--) {
+          trail[i].life -= 0.08;
+          if (trail[i].life <= 0) trail.splice(i, 1);
+        }
+
+        while (trail.length > CONFIG.trailMax) {
+          trail.shift();
+        }
+      }
+
+      function drawGridBackground() {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, viewWidth, viewHeight);
+
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1;
+
+        ctx.beginPath();
+        for (let x = 0.5; x <= viewWidth; x += CONFIG.gridSize) {
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, viewHeight);
+        }
+        for (let y = 0.5; y <= viewHeight; y += CONFIG.gridSize) {
+          ctx.moveTo(0, y);
+          ctx.lineTo(viewWidth, y);
+        }
+        ctx.stroke();
+      }
+
+      function drawTrail() {
+        for (let i = 0; i < trail.length; i++) {
+          const p = trail[i];
+          const t = (i + 1) / trail.length;
+          const alpha = 0.05 + t * 0.22 * p.life;
+          const radius = ball.radius * (0.35 + t * 0.55) * (0.75 + 0.25 * p.life);
+          ctx.beginPath();
+          ctx.fillStyle = `rgba(128,128,128,${alpha})`;
+          ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      function drawSoccerBall() {
+        const r = ball.radius;
+
+        ctx.save();
+        ctx.translate(ball.x, ball.y);
+        ctx.rotate(ball.angle);
+
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#000000';
+        ctx.stroke();
+
+        const clip = new Path2D();
+        clip.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.save();
+        ctx.clip(clip);
+
+        drawPatch(0, -2, r * 0.28, 5, -Math.PI / 2, '#111111');
+
+        const ring1 = [
+          { x: 0, y: -r * 0.56, rot: 0.1 },
+          { x: r * 0.53, y: -r * 0.18, rot: 0.52 },
+          { x: r * 0.33, y: r * 0.44, rot: 1.1 },
+          { x: -r * 0.33, y: r * 0.44, rot: -1.1 },
+          { x: -r * 0.53, y: -r * 0.18, rot: -0.52 }
+        ];
+        for (const p of ring1) {
+          drawPatch(p.x, p.y, r * 0.19, 5, p.rot, '#111111');
+          drawSeamsToCenter(p.x, p.y);
+        }
+
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.4;
+        const seamPoints = [
+          [-r * 0.92, -r * 0.1, -r * 0.2, -r * 0.02],
+          [r * 0.92, -r * 0.1, r * 0.2, -r * 0.02],
+          [-r * 0.65, r * 0.68, -r * 0.18, r * 0.24],
+          [r * 0.65, r * 0.68, r * 0.18, r * 0.24],
+          [0, -r * 0.92, 0, -r * 0.24]
+        ];
+        ctx.beginPath();
+        for (const s of seamPoints) {
+          ctx.moveTo(s[0], s[1]);
+          ctx.quadraticCurveTo(s[2], s[3], 0, 0);
+        }
+        ctx.stroke();
+
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.arc(-r * 0.28, -r * 0.32, r * 0.13, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      function drawPatch(x, y, radius, sides, rotation, color) {
+        ctx.beginPath();
+        for (let i = 0; i < sides; i++) {
+          const a = rotation + i * Math.PI * 2 / sides;
+          const px = x + Math.cos(a) * radius;
+          const py = y + Math.sin(a) * radius;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
+      function drawSeamsToCenter(x, y) {
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(x * 0.72, y * 0.72);
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
+      function render() {
+        drawGridBackground();
+        drawTrail();
+        drawSoccerBall();
+      }
+
+      function gameLoop(timestamp) {
+        if (!lastTime) lastTime = timestamp;
+        let dt = (timestamp - lastTime) / 1000;
+        lastTime = timestamp;
+
+        dt = Math.min(dt, CONFIG.dtMax);
+
+        updatePhysics(dt);
+        updateTrail();
+        render();
+
+        requestAnimationFrame(gameLoop);
+      }
+
+      initCanvas();
+    })();
+  </script>
+</body>
+</html>
